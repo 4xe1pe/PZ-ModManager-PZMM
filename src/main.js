@@ -1,9 +1,9 @@
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path'), fs = require('fs'), fsp = fs.promises, cp = require('child_process');
 const https = require('https'), crypto = require('crypto');
-const instLib = require('./instances'), launcher = require('./launcher'), modOps = require('./mods'), wk = require('./workshop');
+const instLib = require('./instances'), launcher = require('./launcher'), modOps = require('./mods'), wk = require('./workshop'), upd = require('./updates');
 const APPID = '108600';
-let win, S, mods = [], queue = [], running = false, installed = {}, proc = null, logs = [], launching = false, batches = [];
+let win, S, mods = [], queue = [], running = false, installed = {}, proc = null, logs = [], launching = false, batches = [], updating = false, updAbort = false;
 const isActive = (s) => ['Waiting', 'Downloading', 'Processing'].includes(s);
 
 const err = (m) => Object.assign(new Error(m), { human: true });
@@ -13,7 +13,7 @@ const log = (l) => { logs.push(l); if (logs.length > 200) logs.shift(); win && w
 /* ---------- settings ---------- */
 const sfile = () => path.join(app.getPath('userData'), 'settings.json');
 const defaults = () => ({
-  steamcmd: '', steamExe: '', launchArgs: '', library: path.join(app.getPath('documents'), 'PZModManager'), active: 'b42',
+  steamcmd: '', steamExe: '', autoSteam: true, launchArgs: '', library: path.join(app.getPath('documents'), 'PZModManager'), active: 'b42',
   instances: {}, activeInstance: {},
   profiles: {
     b41: { name: 'Build 41', gameDir: '', exePath: '', modsDir: path.join(app.getPath('home'), 'Zomboid', 'mods') },
@@ -69,14 +69,14 @@ function exeFor(pid) {
   if (p.gameDir) { const e = path.join(p.gameDir, 'ProjectZomboid64.exe'); if (fs.existsSync(e)) return e; }
   return '';
 }
-const hasUpdate = (m) => !!(m.remoteUpdated && m.remoteUpdated * 1000 > m.downloadedAt && m.status !== 'Failed');
+const hasUpdate = (m) => upd.updateAvailable(m);
 function pub() {
   const ci = getInst(), p = S.profiles[S.active], exe = exeFor(S.active), li = instLib.linkInfo(p.modsDir || '');
   return {
-    settings: S, busy: running, queue, logs: logs.slice(-40), steam: findSteamcmd(), launching,
+    settings: S, busy: running || updating, queue, logs: logs.slice(-40), steam: findSteamcmd(), launching,
     instance: { id: ci.id, name: ci.name, dir: ci.dir, modsDir: ci.modsDir, linked: instLib.isLinkedTo(p.modsDir, ci.modsDir), linkKind: li.kind },
     exe, exeExists: !!exe && fs.existsSync(exe),
-    mods: mods.map((m) => ({ ...m, installed: !!installed[m.id], update: hasUpdate(m) })),
+    mods: mods.map((m) => ({ ...m, installed: !!installed[m.id], update: hasUpdate(m), updState: upd.updateState(m) })),
     batches: batches.slice(-4).map(batchView)
   };
 }
@@ -157,11 +157,11 @@ async function runJob(j) {
   if (!exe) throw err('SteamCMD was not found. Open Settings to select it or let the app install it.');
   try { touchInstance(getInst(j.pid, j.iid)); } catch { throw err('Cannot write to the instance folder. Pick another one in Settings or create a new instance elsewhere.'); }
   j.status = 'Downloading'; send();
-  let title = j.wid, upd = 0;
+  let title = j.wid, updTime = 0, snap = null;
   try {
     const [d] = await details([j.wid]);
     if (d.result !== 1) throw err(`Workshop item ${j.wid} does not exist or is private. Check the ID/URL.`);
-    title = d.title; upd = d.time_updated;
+    title = d.title; updTime = d.time_updated; snap = upd.snapOf(d);
   } catch (e) { if (e.human) throw e; log('Could not query Steam Web API: ' + e.message); }
   j.title = title;
   const src = path.join(path.dirname(exe), 'steamapps', 'workshop', 'content', APPID, j.wid);
@@ -184,7 +184,7 @@ async function runJob(j) {
   for (const f of found) {
     const info = await modOps.readModInfo(f.info);
     await fsp.cp(f.dir, safeChild(base, f.name), { recursive: true });
-    idx.push({ id: j.wid + '/' + f.name, wid: j.wid, name: f.name, title: f.title, workshopTitle: title, status: 'Downloaded', downloadedAt: Date.now(), remoteUpdated: upd, selected: true, modId: info.id, requires: info.requires });
+    idx.push({ id: j.wid + '/' + f.name, wid: j.wid, name: f.name, title: f.title, workshopTitle: title, status: 'Downloaded', downloadedAt: Date.now(), remoteUpdated: updTime, ...(snap && { snapDl: snap, snapSeen: snap, checkedAt: Date.now() }), selected: true, modId: info.id, requires: info.requires });
   }
   await writeIdx(j.pid, j.iid, idx); if (isCur(j)) mods = idx;
   // a requirement may still be downloading in this instance: only warn when nothing else for it is pending (collections re-check at the end)
@@ -291,16 +291,46 @@ ipcMain.handle('download', wrap(async (input) => {
   queue = queue.filter((q) => !(q.wid === wid && q.pid === S.active && q.iid === ci.id)); queue.push({ wid, pid: S.active, iid: ci.id, iname: ci.name, title: wid, status: 'Waiting' });
   send(); processQueue(); return { info: `Added to download queue for instance "${ci.name}".` };
 }));
-ipcMain.handle('cancel', wrap(async () => { queue.forEach((q) => { if (q.status === 'Waiting') { q.status = 'Failed'; q.msg = 'Cancelled'; } if (q.status === 'Downloading') q.cancelled = true; }); if (proc) proc.kill(); send(); }));
+ipcMain.handle('cancel', wrap(async () => { queue.forEach((q) => { if (q.status === 'Waiting') { q.status = 'Failed'; q.msg = 'Cancelled'; } if (q.status === 'Downloading') q.cancelled = true; }); updAbort = true; if (proc) proc.kill(); send(); }));
 ipcMain.handle('select', wrap(async (id, v) => { const m = mods.find((x) => x.id === id); if (m) { m.selected = v; await saveMods(); } }));
-ipcMain.handle('checkUpdates', wrap(async () => {
-  const ids = [...new Set(mods.filter((m) => m.status !== 'Failed').map((m) => m.wid))]; if (!ids.length) return { info: 'No mods to check.' };
-  let d; try { d = await details(ids); } catch (e) { throw err('Could not check updates: ' + e.message); }
-  for (const x of d) if (x.result === 1) mods.filter((m) => m.wid === String(x.publishedfileid)).forEach((m) => (m.remoteUpdated = x.time_updated));
-  await saveMods(); send();
-  const n = new Set(mods.filter((m) => m.remoteUpdated * 1000 > m.downloadedAt).map((m) => m.wid)).size;
-  return { info: n ? `${n} Workshop item(s) have updates. Re-download them to update.` : 'Everything is up to date.' };
-}));
+let checking = false;
+const localChecks = new Map();
+/** hand-installed mods of the instance's Mods folder, with their Workshop ID where it can be determined */
+async function findLocals(inst) {
+  const exe = findSteamcmd();
+  const roots = [
+    ...Object.values(S.profiles).filter((p) => p.gameDir).map((p) => path.resolve(p.gameDir, '..', '..', 'workshop', 'content', APPID)),
+    ...(exe ? [path.join(path.dirname(exe), 'steamapps', 'workshop', 'content', APPID)] : []),
+    ...Object.values(S.instances).flat().map((i) => i.libDir)
+  ];
+  const locals = (await modOps.withLocal(inst, await readIdx(inst.pid, inst.id))).filter((m) => m.local);
+  return modOps.findWorkshopIds(locals, inst.modsDir, roots);
+}
+async function checkInstance(inst) {
+  if (updating) throw err('An update is running. Wait for it to finish.');
+  if (checking) throw err('A check for updates is already running.');
+  checking = true;
+  try {
+    let found = await findLocals(inst);
+    const r = await upd.checkUpdates({
+      readIdx: async () => (await readIdx(inst.pid, inst.id)).concat(found), details,
+      saveIdx: async (arr) => { found = arr.filter((m) => m.local); await writeIdx(inst.pid, inst.id, modOps.withoutLocal(arr)); }
+    });
+    for (const m of found) {
+      localChecks.set(inst.id + '/' + m.name, m);
+      if (m.wid === 'local') r.results.push({ name: m.title, r: 'Unavailable', msg: 'Not checked: no Workshop ID found for this mod.' });
+    }
+    const unknown = found.filter((m) => m.wid === 'local').length;
+    mods = await readIdx(S.active); send();
+    const note = (!r.checked ? 'No Workshop mods could be checked in this instance.'
+      : `${r.updates} with updates · ${r.upToDate} up to date${r.failed ? ` · ${r.failed} could not be checked` : ''}.`)
+      + (unknown ? ` ${unknown} without a Workshop ID.` : '');
+    return { ...r, note, instance: inst.name };
+  } catch (e) { throw e.human ? e : err('Could not check updates: ' + e.message); }
+  finally { checking = false; }
+}
+ipcMain.handle('checkUpdates', wrap(async () => ({ info: (await checkInstance({ ...getInst(), pid: S.active })).note })));
+ipcMain.handle('checkInstanceUpdates', wrap(async (iid) => checkInstance(locate(iid))));
 ipcMain.handle('push', wrap(async () => {
   const p = S.profiles[S.active], ci = getInst(), dir = ci.modsDir;
   try { touchInstance(ci); await fsp.access(dir, fs.constants.W_OK); } catch { throw err('The instance Mods folder is invalid or not writable: ' + dir); }
@@ -373,11 +403,11 @@ async function prepareInstance(pid) { // make the game's Mods folder point at th
     isManaged: (t) => Object.values(S.instances).flat().some((i) => instLib.samePath(t, i.modsDir)),
     confirmAdopt: async ({ link, names }) => {
       const r = await dialog.showMessageBox(win, {
-        type: 'question', buttons: [`Import into "${ci.name}" and continue`, 'Keep as backup and continue', 'Cancel'], defaultId: 0, cancelId: 2, title: 'Existing Mods folder found',
+        type: 'question', buttons: [`Move into "${ci.name}" and continue`, 'Cancel'], defaultId: 0, cancelId: 1, title: 'Existing Mods folder found',
         message: 'Your Project Zomboid Mods folder already contains files.',
-        detail: `To switch between instances, this app turns\n${link}\ninto a link to the selected instance's folder.\n\nNothing is deleted: the current folder is renamed to "${path.basename(link)}.pzmm-backup-<date>" next to it.\n\n"Import" additionally copies its ${names.length} item(s) into the instance "${ci.name}" so they stay available:\n${names.slice(0, 8).map((n) => '• ' + n).join('\n')}${names.length > 8 ? '\n• ...' : ''}`
+        detail: `To switch between instances, this app turns\n${link}\ninto a link to the selected instance's folder.\n\nIts ${names.length} item(s) are moved into the instance "${ci.name}" (no backup copy is kept):\n${names.slice(0, 8).map((n) => '• ' + n).join('\n')}${names.length > 8 ? '\n• ...' : ''}`
       });
-      return ['import', 'backup', 'cancel'][r.response];
+      return ['move', 'cancel'][r.response];
     }
   });
 }
@@ -407,7 +437,7 @@ ipcMain.handle('instActivate', wrap(async () => {
   launching = true; send();
   try {
     const ci = getInst(), a = await prepareInstance(S.active);
-    return { info: a.already ? `"${ci.name}" is already active in the game.` : `"${ci.name}" is now the active instance.${a.backup ? ' Your previous Mods folder was kept as ' + a.backup : ''}` };
+    return { info: a.already ? `"${ci.name}" is already active in the game.` : `"${ci.name}" is now the active instance.` };
   } finally { launching = false; send(); }
 }));
 ipcMain.handle('instDelete', wrap(async (id) => {
@@ -454,6 +484,7 @@ ipcMain.handle('pickSteamExe', wrap(async () => {
 ipcMain.handle('setLaunchArgs', wrap(async (v) => { S.launchArgs = String(v == null ? '' : v).trim(); saveSettings(); send(); }));
 ipcMain.handle('steamInfo', wrap(async () => ({ path: await launcher.findSteamExe({ configured: S.steamExe, gameDir: S.profiles[S.active].gameDir }) })));
 
+ipcMain.handle('setAutoSteam', wrap(async (v) => { S.autoSteam = !!v; saveSettings(); send(); }));
 ipcMain.handle('launch', wrap(async () => {
   if (launching) throw err('A launch is already in progress.');
   launching = true; send();
@@ -464,14 +495,15 @@ ipcMain.handle('launch', wrap(async () => {
     if (!isFile) throw err('The game executable was not found:\n' + exe + '\nSelect it again with "Select executable…".');
     const g = await launcher.anyRunning([path.basename(exe), ...launcher.GAME_PROCS]);
     if (g) throw err(`Project Zomboid is already running (${g}). Close it first so the selected instance can be activated safely.`);
-    const steamExe = await launcher.findSteamExe({ configured: S.steamExe, gameDir: p.gameDir || path.dirname(exe) });
-    if (!steamExe && !(await launcher.isProcessRunning(launcher.STEAM_PROC))) throw err('Steam is not running and steam.exe could not be found. Start Steam yourself, or choose steam.exe in Settings.');
+    const openSteam = S.autoSteam !== false;
+    const steamExe = !openSteam ? '' : await launcher.findSteamExe({ configured: S.steamExe, gameDir: p.gameDir || path.dirname(exe) });
+    if (openSteam && !steamExe && !(await launcher.isProcessRunning(launcher.STEAM_PROC))) throw err('Steam is not running and steam.exe could not be found. Start Steam yourself, or choose steam.exe in Settings.');
     log(`Preparing instance "${ci.name}"...`);
     const a = await prepareInstance(pid); send();
     log(a.already ? `Instance "${ci.name}" was already active.` : `Instance "${ci.name}" activated.`);
-    const res = await launcher.launchSequence({ exe, steamExe, log, args: launcher.parseArgs(S.launchArgs) });
+    const res = await launcher.launchSequence({ exe, steamExe, openSteam, log, args: launcher.parseArgs(S.launchArgs) });
     log(`Launched Project Zomboid with instance "${ci.name}".`);
-    return { info: `Launched Project Zomboid with instance "${ci.name}".${res.steamStarted ? ' Steam was started first.' : ''}${a.backup ? ' Your previous Mods folder was kept as ' + a.backup + '.' : ''}${res.note ? ' ' + res.note : ''}` };
+    return { info: `Launched Project Zomboid with instance "${ci.name}".${res.steamStarted ? ' Steam was started first.' : ''}${res.note ? ' ' + res.note : ''}` };
   } finally { launching = false; send(); }
 }));
 
@@ -498,9 +530,10 @@ ipcMain.handle('modsAll', wrap(async () => {
   const items = [];
   for (const [pid, L] of Object.entries(S.instances)) for (const i of L) {
     const list = (await modDeps.readIdx(pid, i.id)).sort((a, b) => String(a.title).localeCompare(String(b.title)));
-    for (const m of list) {
+    for (const e of list) {
+      const m = (e.local && localChecks.get(i.id + '/' + e.name)) || e;
       const ok = m.status !== 'Failed';
-      items.push({ iid: i.id, iname: i.name, pid, pname: (S.profiles[pid] || {}).name || pid, id: m.id, wid: m.wid, name: m.name, title: m.title, status: m.status, error: m.error, downloadedAt: m.downloadedAt, update: hasUpdate(m), selected: !!m.selected,
+      items.push({ iid: i.id, iname: i.name, pid, pname: (S.profiles[pid] || {}).name || pid, id: e.id, wid: e.wid, name: m.name, title: m.title, status: m.status, error: m.error, downloadedAt: m.downloadedAt, update: hasUpdate(m), updState: upd.updateState(m), checkedAt: m.checkedAt, selected: !!m.selected,
         hasLib: ok && fs.existsSync(path.join(i.libDir, m.wid, m.name)), inMods: ok && fs.existsSync(path.join(i.modsDir, m.name)) });
     }
   }
@@ -516,6 +549,70 @@ ipcMain.handle('modsDelete', wrap(async (items, mode) => {
   const list = (items || []).map((x) => ({ inst: locate(x.iid), id: x.id }));
   if (!list.length) throw err('Select the mods you want to delete first.');
   return withModsLock(list.map((x) => x.inst), async () => ({ results: await modOps.deleteMods(list, mode, modDeps) }));
+}));
+
+/* ---------- update all mods of one instance (All mods > Update All Mods) ---------- */
+/** Same SteamCMD call as runJob. Nothing in the instance is touched here: the files land in SteamCMD's own folder. */
+async function downloadForUpdate(exe, wid) {
+  const src = path.join(path.dirname(exe), 'steamapps', 'workshop', 'content', APPID, wid);
+  // never mix a stale cached copy into the new version; keep it aside (it also identifies hand-installed mods) until the download works
+  const aside = src + '.pzmm-old';
+  await fsp.rm(aside, { recursive: true, force: true });
+  if (fs.existsSync(src)) await fsp.rename(src, aside);
+  try {
+    const found = await downloadFresh(exe, wid, src);
+    await fsp.rm(aside, { recursive: true, force: true }).catch(() => {});
+    return found;
+  } catch (e) {
+    if (fs.existsSync(aside)) { await fsp.rm(src, { recursive: true, force: true }).catch(() => {}); await fsp.rename(aside, src).catch(() => {}); }
+    throw e;
+  }
+}
+async function downloadFresh(exe, wid, src) {
+  let r;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    r = await runSteam(exe, wid, (l) => log(l));
+    if (r.spawnError) throw err('SteamCMD could not be started (' + r.spawnError.code + '). Check the SteamCMD path and permissions.');
+    if (/Success\. Downloaded item/i.test(r.out) || steamErr(r.out) || updAbort) break;
+    log('SteamCMD did not report success (exit ' + r.code + '), retrying once...');
+  }
+  if (updAbort) throw err('Download cancelled. The current version was kept.');
+  if (!/Success\. Downloaded item/i.test(r.out)) throw err((steamErr(r.out) || `SteamCMD finished without downloading the item (exit code ${r.code}).`) + ' The current version was kept.');
+  if (!fs.existsSync(src)) throw err('SteamCMD reported success but the downloaded files are missing. The current version was kept.');
+  const found = await findMods(src);
+  if (!found.length) throw err('The download contains no valid Project Zomboid mod (no mod.info found). The current version was kept.');
+  return found;
+}
+ipcMain.handle('updateAll', wrap(async (iid) => {
+  const inst = locate(iid), exe = findSteamcmd();
+  if (!exe) throw err('SteamCMD was not found. Open Settings to select it or let the app install it.');
+  if (checking) throw err('A check for updates is running. Wait for it to finish.');
+  return withModsLock([inst], async () => {
+    touchInstance(inst);
+    updating = true; updAbort = false; send();
+    const say = (text) => { log(text); win && win.webContents.send('updProgress', { text }); };
+    try {
+      let r, locals;
+      try {
+        say('Scanning the installed mods…');
+        locals = await findLocals(inst);
+        r = await upd.updateAll({
+          idx: (await readIdx(inst.pid, inst.id)).concat(locals), libDir: inst.libDir, modsDir: inst.modsDir,
+          details: (ids) => details(ids), download: (wid) => downloadForUpdate(exe, wid), readInfo: (d) => modOps.readModInfo(d),
+          saveIdx: async (arr) => {
+            for (const m of arr.filter((x) => x.local)) localChecks.set(inst.id + '/' + m.name, m);
+            await writeIdx(inst.pid, inst.id, modOps.withoutLocal(arr));
+          }, onProgress: say, aborted: () => updAbort
+        });
+      } catch (e) { throw e.human ? e : err('Could not update: ' + e.message); }
+      const unknown = locals.filter((m) => m.wid === 'local');
+      for (const m of unknown) { localChecks.set(inst.id + '/' + m.name, m); r.results.push({ name: m.title, r: 'Unavailable', msg: 'Not updated: no Workshop ID found for this mod.' }); }
+      const note = (!r.checked ? 'This instance has no installed Workshop mods to update.'
+        : `${r.updated} updated · ${r.upToDate} already up to date${r.failed ? ` · ${r.failed} failed (their current versions were kept)` : ''}.`)
+        + (unknown.length ? ` ${unknown.length} without a Workshop ID.` : '');
+      return { results: r.results, note, instance: inst.name };
+    } finally { updating = false; updAbort = false; send(); }
+  });
 }));
 
 /* ---------- Steam Workshop collections ---------- */

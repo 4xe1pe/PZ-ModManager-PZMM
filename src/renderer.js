@@ -29,7 +29,7 @@ function hydratePosters(root) {
 }
 
 let st = null, curId = null, curTitle = '', forced = '', view = 'browser', instSig = '';
-let curKind = null, curCount = 0, amTab = 'mods', dlRows = [];
+let curKind = null, curCount = 0;
 let modQ = '', modF = 'all', amQ = '', amF = 'all';
 const wv = $('wv');
 let am = [], amRows = [], amSel = new Set(), amOpen = false, amBusy = false, amSig = '', amFilter = '', amTarget = '';
@@ -49,10 +49,10 @@ function hydrateInstIcons(root) {
 }
 
 /* ---------- feedback: toast, dialogs, context menu ---------- */
-function toast(r, okMsg) {
+function toast(r, okMsg, sticky) {
   const m = r && r.error ? r.error : (r && r.info) || okMsg; if (!m) return;
   const t = $('toast'); t.textContent = m; t.className = r && r.error ? 'err' : ''; t.hidden = false;
-  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), r && r.error ? 9000 : 4000);
+  clearTimeout(toast.t); if (!sticky) toast.t = setTimeout(() => (t.hidden = true), r && r.error ? 9000 : 4000);
 }
 function modal(title, body, buttons, extra, after) {
   return new Promise((res) => {
@@ -97,6 +97,11 @@ const allInst = () => Object.entries(st.settings.instances).flatMap(([pid, l]) =
 const instById = (id) => allInst().find((i) => i.id === id);
 const mState = (m) => (m.status === 'Failed' ? 'Failed' : m.installed ? 'Installed' : 'Downloaded');
 const matchQ = (m, q) => !q || [m.title, m.name, m.wid].some((x) => String(x ?? '').toLowerCase().includes(q));
+const updCell = (m) => {
+  const when = m.checkedAt ? ` title="Last checked ${esc(new Date(m.checkedAt).toLocaleString())}"` : '';
+  const [cls, text] = { update: ['b-upd', 'Update available'], current: ['b-Installed', 'Up to date'], error: ['b-Failed', 'Check failed'], unknown: ['b-wait', 'Not checked'], local: ['b-wait', 'Not on Workshop'] }[m.updState] || [];
+  return text ? `<span class="badge ${cls}"${when}>${text}</span>` : '<span class="muted">—</span>';
+};
 const matchF = (state, upd, f) => f === 'all' || (f === 'update' ? !!upd : f === state.toLowerCase());
 
 /* ---------- main render (called on every state push) ---------- */
@@ -185,7 +190,7 @@ function renderMods() {
   $('modsTitle').textContent = cur.name;
   $('modsSub').textContent = `${P.name} · ${st.mods.length} mod(s)${picked ? ` · ${picked} selected` : ''}`;
   $('btnRemove').disabled = !picked || st.busy;
-  $('btnUpdates').disabled = !st.mods.length;
+  $('btnUpdates').disabled = false;
   if (!st.mods.length) {
     $('modTable').innerHTML = `<div class="empty"><div class="empty-ic">${icon('box')}</div><b>No mods in this instance yet</b><p>Open the Workshop browser, find a mod and press Download. It will appear here.</p><button id="emptyBrowse" class="primary">${icon('globe')}Open Workshop browser</button></div>`;
     $('emptyBrowse').onclick = () => showView('browser');
@@ -231,6 +236,17 @@ function nav() {
   if (id) kindOf(id).then((k) => { if (curId === id && k && k.kind && k.kind !== 'unknown') { curKind = k.kind; curCount = k.count || 0; renderDetect(); syncDownloadBtn(); } });
 }
 
+/* In All mods the top-bar Push button becomes "Update All Mods"; everywhere else it is unchanged. */
+const pushBtnHtml = $('btnPush').innerHTML, pushBtnTitle = $('btnPush').title;
+const updateMode = () => view === 'all';
+function syncPushBtn() {
+  const b = $('btnPush'), u = updateMode();
+  if (b.dataset.mode === (u ? 'update' : 'push')) return;
+  b.dataset.mode = u ? 'update' : 'push';
+  b.innerHTML = u ? '<svg class="ic"><use href="#i-refresh"/></svg>Update All Mods' : pushBtnHtml;
+  b.title = u ? 'Check every mod of this instance for Workshop updates and install the new versions' : pushBtnTitle;
+}
+
 /* ---------- navigation between sections ---------- */
 function showView(v) {
   view = v;
@@ -238,6 +254,7 @@ function showView(v) {
   $('modsView').hidden = v !== 'mods'; $('browser').hidden = v !== 'browser'; $('allModsView').hidden = v !== 'all';
   amOpen = v === 'all';
   if (amOpen) { amSig = ''; amSync(); }
+  syncPushBtn();
 }
 
 /* ---------- instance actions ---------- */
@@ -275,11 +292,10 @@ async function loadAllMods() {
 }
 function amSync() {
   if (!amOpen || !st) return;
-  const sig = JSON.stringify([st.busy, st.settings.instances, st.mods.map((m) => [m.id, m.status, m.installed, m.selected]), st.queue.map((q) => q.status), (st.batches || []).map((b) => b.status)]);
+  const sig = JSON.stringify([st.busy, st.settings.instances, st.mods.map((m) => [m.id, m.status, m.installed, m.selected, m.updState]), st.queue.map((q) => q.status), (st.batches || []).map((b) => b.status)]);
   if (sig !== amSig) { amSig = sig; loadAllMods(); }
 }
 function amBar() {
-  if (amTab === 'downloads') return; // the Downloads tab writes its own counter
   const n = amSelected().length;
   $('amCount').textContent = n ? `${n} selected` : `${amRows.length} shown`;
   $('amMove').disabled = $('amDel').disabled = !n || amBusy;
@@ -298,8 +314,7 @@ function renderAllMods() {
   $('amFilter').innerHTML = groups(amFilter);
   $('amTarget').innerHTML = groups(amTarget);
   const q = amQ.trim().toLowerCase();
-  syncAmTabs();
-  if (amTab === 'downloads') return renderDownloads(q);
+  syncPushBtn();
   amRows = am.filter((m) => m.iid === amFilter && matchQ(m, q) && matchF(amState(m), m.update, amF));
   $('amTable').innerHTML = !am.some((m) => m.iid === amFilter) ? '<div class="empty"><div class="empty-ic">' + icon('list') + '</div><b>No mods in this instance</b><p>Pick another instance above, or download or copy mods into this one.</p></div>'
     : !amRows.length ? '<div class="empty"><b>No mods match</b><p>Try another search or filter.</p></div>'
@@ -311,33 +326,9 @@ function renderAllMods() {
         <td class="muted">${esc(m.iname)}</td><td class="muted">${esc(m.pname)}</td>
         <td class="hide-md muted">${m.downloadedAt ? new Date(m.downloadedAt).toLocaleString() : '—'}</td>
         <td><span class="badge b-${s}">${s === 'Missing' ? 'Files missing' : s}</span></td>
-        <td>${m.update ? '<span class="badge b-upd">Update available</span>' : '<span class="muted">—</span>'}</td></tr>`;
+        <td>${updCell(m)}</td></tr>`;
     }).join('')}</tbody></table>`;
   amBar(); hydratePosters($('amTable'));
-}
-function syncAmTabs() {
-  const waiting = am.filter((m) => m.iid === amFilter && amState(m) === 'Downloaded').length;
-  document.querySelectorAll('#allModsView .tab').forEach((t) => { const on = t.dataset.t === amTab; t.classList.toggle('on', on); t.setAttribute('aria-selected', String(on)); });
-  $('dlCount').textContent = waiting || '';
-  $('amActs').hidden = amTab !== 'mods';
-  $('amStatus').hidden = amTab !== 'mods';
-}
-/* Downloads tab: downloaded mods of the chosen instance that are not in its Mods folder yet.
-   Nothing is pushed from here: the top-bar "Push to Project Zomboid" button does that (it only ever uses the selected instance). */
-function renderDownloads(q) {
-  const sameAsCur = curInst().id === amFilter;
-  dlRows = am.filter((m) => m.iid === amFilter && amState(m) === 'Downloaded' && matchQ(m, q));
-  $('amCount').textContent = `${dlRows.length} waiting`;
-  const hasAny = am.some((m) => m.iid === amFilter);
-  $('amTable').innerHTML = !hasAny ? '<div class="empty"><div class="empty-ic">' + icon('list') + '</div><b>No mods in this instance</b><p>Pick another instance above, or download mods into this one.</p></div>'
-    : !dlRows.length ? '<div class="empty"><div class="empty-ic">' + icon('download') + '</div><b>Nothing is waiting to be pushed</b><p>Mods you download show up here until they are pushed into Project Zomboid.</p></div>'
-    : `<div class="dl-hint muted">Downloaded mods wait here until you push them. Downloading never installs them by itself: tick the mods to include, then press <b>Push to Project Zomboid</b> in the top bar.${sameAsCur ? '' : ' Select this instance to change which mods are ticked.'}</div>
-      <table><thead><tr><th class="c-chk" title="Ticked mods are pushed">Push</th><th>Mod</th><th class="hide-md">Downloaded</th><th>Status</th></tr></thead><tbody>${dlRows.map((m) => `<tr class="${m.selected ? 'sel-row' : ''}" data-dl="${esc(m.id)}">
-        <td class="c-chk"><input type="checkbox" class="dlSel" data-id="${esc(m.id)}" ${m.selected ? 'checked' : ''} ${sameAsCur ? '' : 'disabled'}></td>
-        <td><div class="modcell">${modIcon(m, m.iid)}<div class="mc-txt"><div class="mc-title">${esc(m.title)}</div><small>${m.name && m.name !== m.title ? esc(m.name) + ' · ' : ''}Workshop ${esc(m.wid)}</small></div></div></td>
-        <td class="hide-md muted">${m.downloadedAt ? new Date(m.downloadedAt).toLocaleString() : '—'}</td>
-        <td><span class="badge ${m.selected ? 'b-Downloaded' : 'b-wait'}">${m.selected ? 'Ready to push' : 'Not ticked'}</span></td></tr>`).join('')}</tbody></table>`;
-  hydratePosters($('amTable'));
 }
 async function amMoveFlow() {
   const S = st.settings, to = allInst().find((i) => i.id === amTarget), sel = amSelected(), mv = sel.filter((m) => m.iid !== to.id && m.status !== 'Failed');
@@ -365,8 +356,8 @@ async function amDelFlow() {
 }
 
 /* ---------- results / settings / conflicts ---------- */
-const resultIcon = { Installed: '✔', Moved: '✔', Replaced: '✔', 'Kept both': '✔', Removed: '✔', Downloaded: '✔', 'Already installed': '＝', Skipped: '↷', 'Not downloaded': '↷', Unavailable: '✖', Partial: '⚠', Failed: '✖' };
-const resultRows = (results) => results.map((x) => `<div class="res-row"><span>${resultIcon[x.r] || ''} ${esc(x.name)}${x.from ? ` <small>(${esc(x.from)})</small>` : ''}</span><span class="${['Failed', 'Partial', 'Unavailable'].includes(x.r) ? 'bad' : ['Installed', 'Moved', 'Replaced', 'Kept both', 'Removed', 'Downloaded'].includes(x.r) ? 'ok' : ''}">${x.r}${x.msg ? ' – ' + esc(x.msg) : ''}</span></div>`).join('');
+const resultIcon = { Installed: '✔', Moved: '✔', Replaced: '✔', 'Kept both': '✔', Removed: '✔', Downloaded: '✔', Updated: '✔', 'Up to date': '＝', 'Update available': '⬆', 'Already installed': '＝', Skipped: '↷', 'Not downloaded': '↷', Unavailable: '✖', Partial: '⚠', Failed: '✖' };
+const resultRows = (results) => results.map((x) => `<div class="res-row"><span>${resultIcon[x.r] || ''} ${esc(x.name)}${x.from ? ` <small>(${esc(x.from)})</small>` : ''}</span><span class="${['Failed', 'Partial', 'Unavailable'].includes(x.r) ? 'bad' : ['Installed', 'Moved', 'Replaced', 'Kept both', 'Removed', 'Downloaded', 'Updated'].includes(x.r) ? 'ok' : ''}">${x.r}${x.msg ? ' – ' + esc(x.msg) : ''}</span></div>`).join('');
 
 /* ---------- event wiring (set up once) ---------- */
 document.querySelectorAll('.nav-item').forEach((t) => (t.onclick = () => showView(t.dataset.s)));
@@ -427,15 +418,37 @@ $('btnLaunch').onclick = async () => {
 $('btnUpdates').onclick = () => act(api.checkUpdates());
 $('btnClear').onclick = () => act(api.clearCache());
 $('btnRemove').onclick = () => act(api.remove(st.mods.filter((m) => m.selected).map((m) => m.id)));
+api.on('updProgress', (d) => toast({ info: d.text }, undefined, true));
+async function updateAllMods() {
+  const iid = amFilter || curInst().id, inst = instById(iid);
+  $('btnPush').disabled = true; toast({ info: 'Checking for updates… progress is shown in the status bar.' });
+  $('amCheck').disabled = true;
+  const r = await api.updateAll(iid); $('btnPush').disabled = $('amCheck').disabled = false; $('toast').hidden = true;
+  if (r.error) return toast(r);
+  modal('Update finished – instance “' + (r.instance || (inst && inst.name) || '') + '”', (r.results.length ? resultRows(r.results) : '') + (r.note ? `<div class="opt muted">${esc(r.note)}</div>` : ''), [['OK', 1, 'primary']]);
+  loadAllMods();
+}
+$('amCheck').onclick = async () => {
+  $('amCheck').disabled = $('btnPush').disabled = true; toast({ info: 'Checking for updates…' }, undefined, true);
+  const r = await api.checkInstanceUpdates(amFilter || curInst().id);
+  $('amCheck').disabled = $('btnPush').disabled = false; $('toast').hidden = true;
+  if (r.error) return toast(r);
+  await loadAllMods();
+  modal('Update check – instance “' + (r.instance || '') + '”', resultRows(r.results) + `<div class="opt muted">${esc(r.note)}</div>`, [['OK', 1, 'primary']]); // the title is set as text, not HTML
+};
 $('btnPush').onclick = async () => {
+  if (updateMode()) return updateAllMods();
   $('btnPush').disabled = true; const r = await api.push(); $('btnPush').disabled = false;
   if (r.error) return toast(r);
   modal('Push finished – instance “' + (r.instance || '') + '”', resultRows(r.results) + (r.note ? `<div class="opt muted">${esc(r.note)}</div>` : ''), [['OK', 1, 'primary']]);
 };
 $('btnSettings').onclick = async () => {
   const S = st.settings, sx = await api.steamInfo();
-  const body = `<div class="row"><span>Steam (for launching)</span><span>${sx.path ? esc(sx.path) : '<b class="bad">not found</b>'}</span></div><div class="row"><span>SteamCMD</span><span>${st.steam ? esc(st.steam) : '<b class="bad">not found</b>'}</span></div><div class="row"><span>Library</span><span>${esc(S.library)}</span></div><div class="fld" style="margin-top:14px"><label>Custom launch arguments</label><input data-f="launchArgs" value="${esc(S.launchArgs || '')}" placeholder="-javaagent:ZombieBuddy.jar"><small>Passed to the game when launching. Separate arguments with spaces; use quotes for values containing spaces. Leave empty for a normal launch.</small></div>`;
-  const r = await modal('Settings', body, [['Select steam.exe…', 'x'], ['Select SteamCMD…', 's'], ['Install SteamCMD', 'i'], ['Library folder…', 'l'], ['Close', 'c', 'primary']]);
+  const on = S.autoSteam !== false;
+  const body = `<div class="row"><span>Open Steam when launching</span><span><label class="switch"><span id="setSteamTxt">${on ? 'ON' : 'OFF'}</span><input type="checkbox" role="switch" id="setSteam" aria-label="Open Steam when launching" ${on ? 'checked' : ''}></label></span></div><div class="row"><span>Steam (for launching)</span><span>${sx.path ? esc(sx.path) : '<b class="bad">not found</b>'}</span></div><div class="row"><span>SteamCMD</span><span>${st.steam ? esc(st.steam) : '<b class="bad">not found</b>'}</span></div><div class="row"><span>Library</span><span>${esc(S.library)}</span></div><div class="fld" style="margin-top:14px"><label>Custom launch arguments</label><input data-f="launchArgs" value="${esc(S.launchArgs || '')}" placeholder="-javaagent:ZombieBuddy.jar"><small>Passed to the game when launching. Separate arguments with spaces; use quotes for values containing spaces. Leave empty for a normal launch.</small></div>`;
+  const r = await modal('Settings', body, [['Select steam.exe…', 'x'], ['Select SteamCMD…', 's'], ['Install SteamCMD', 'i'], ['Library folder…', 'l'], ['Close', 'c', 'primary']], false, () => {
+    $('setSteam').onchange = (e) => { $('setSteamTxt').textContent = e.target.checked ? 'ON' : 'OFF'; act(api.setAutoSteam(e.target.checked)); };
+  });
   if (r.f && r.f.launchArgs !== undefined && r.f.launchArgs.trim() !== (S.launchArgs || '').trim()) await api.setLaunchArgs(r.f.launchArgs);
   if (r.val === 'x') act(api.pickSteamExe()); if (r.val === 's') act(api.pickSteamcmd()); if (r.val === 'i') act(api.installSteamcmd(), 'Installing SteamCMD, see status bar…'); if (r.val === 'l') act(api.pickLibrary());
 };
@@ -481,13 +494,7 @@ $('amTable').addEventListener('change', (e) => {
   const t = e.target;
   if (t.classList.contains('amSel')) { const m = amRows.find((x) => amKey(x) === t.dataset.k); if (m) { t.checked ? amSel.add(amKey(m)) : amSel.delete(amKey(m)); t.closest('tr').classList.toggle('sel-row', t.checked); } amBar(); }
   else if (t.id === 'amAll') { amRows.forEach((m) => (t.checked ? amSel.add(amKey(m)) : amSel.delete(amKey(m)))); renderAllMods(); }
-  else if (t.classList.contains('dlSel')) {
-    const m = dlRows.find((x) => x.id === t.dataset.id); if (!m || curInst().id !== m.iid) return;
-    m.selected = t.checked; const sm = st.mods.find((x) => x.id === m.id); if (sm) sm.selected = t.checked;
-    api.select(m.id, t.checked); renderAllMods();
-  }
 });
-document.querySelectorAll('#allModsView .tab').forEach((t) => (t.onclick = () => { amTab = t.dataset.t; renderAllMods(); }));
 $('amTable').addEventListener('contextmenu', (e) => {
   const tr = e.target.closest('tr[data-k]'); if (!tr) return;
   const m = amRows.find((x) => amKey(x) === tr.dataset.k); if (!m) return;

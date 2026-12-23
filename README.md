@@ -67,7 +67,7 @@ Executables should not be committed to the repository. Build the `.exe`, then up
 ## Launching the game
 * **▶ Launch Project Zomboid** (top of the right-hand panel). The executable is detected from the game folder; use
   **Select executable…** to pick `ProjectZomboid64.exe` manually. The path is saved per version profile.
-* Order: (1) the selected instance is activated, (2) Steam is started **only if `steam.exe` is not already running**
+* Order: (1) the selected instance is activated, (2) if Settings → *Open Steam when launching* is **ON**, Steam is started **only if `steam.exe` is not already running**
   (the app waits until Steam has logged in, up to 60 s), (3) `ProjectZomboid64.exe` is started **directly** as its own
   detached process (working directory = game folder). The game is never started through Steam.
 * Steam is located via the Windows registry, the game folder (`...\Steam\steamapps\common\...`) or the default folders;
@@ -92,11 +92,10 @@ delete** them; every instance has its own mod list, downloads, update state and 
 
 Both are refused while a download is running for one of the instances, or while the game is running with one of them active.
 
-### Downloads tab
-The **All mods** page has two browser-style tabs next to its title. **Mods** is the list described above. **Downloads**
-lists the downloaded Workshop mods of the instance chosen in the dropdown that are not in its Mods folder yet. Downloading
-never installs anything by itself: tick the mods to include, then press **Push to Project Zomboid** (top bar), which
-pushes the selected instance.
+### Downloads section
+**Downloads** in the left sidebar lists the selected instance's mods. Downloading never installs anything by itself: tick
+the mods to include, then press **Push to Project Zomboid** (top bar). Use the *Downloaded* state filter to see the mods
+that are not in the Mods folder yet. **All mods** holds the list across instances.
 
 ### Steam Workshop collections
 Open a collection page in the Workshop browser and the toolbar button becomes **Download collection**. The app reads the
@@ -124,8 +123,8 @@ Project Zomboid reads local mods from `%UserProfile%\Zomboid\mods` and has no se
 `Zomboid\mods` into a **directory junction** pointing at the selected instance's `mods` folder, right before launch.
 Saves, options and the rest of `Zomboid` stay shared; the mod-menu list (`default.txt`) is per instance.
 
-Safety rules: a real, non-empty `Zomboid\mods` is never deleted - you choose to *import* it into the instance and/or keep
-it; either way it is renamed to `mods.pzmm-backup-<date>` beside it. Links are removed without touching their target;
+Safety rules: before replacing a real, non-empty Mods folder, the app asks, then **moves** its contents into the instance.
+No backup copy is made when switching instances. Links are removed without touching their target;
 a link that this app didn't create is never replaced; each switch is verified by writing a probe file through the link
 and is rolled back on any error. Switching is refused while the game is running. Deleting an instance requires a marker
 file written by this app, is refused for the instance currently active in the game, and can keep the files.

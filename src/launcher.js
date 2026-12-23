@@ -82,7 +82,7 @@ function parseArgs(s) {
 }
 
 /**
- * Order: (1) Steam if not already running, wait for it to initialise, (2) the game, directly.
+ * Order: (1) unless o.openSteam is false, Steam if not already running, wait for it to initialise, (2) the game, directly.
  * All side effects are injectable so the sequence can be unit-tested.
  */
 async function launchSequence(o) {
@@ -93,7 +93,9 @@ async function launchSequence(o) {
     minWait: 5000, graceAfterReady: 3000, steamTimeout: 60000
   }, o);
   let steamStarted = false, note = '';
-  if (await d.isRunning(STEAM_PROC)) {
+  if (d.openSteam === false) {
+    d.log('Skipping Steam, as requested.');
+  } else if (await d.isRunning(STEAM_PROC)) {
     d.log('Steam is already running - not starting another instance.');
   } else {
     if (!d.steamExe) throw err('Steam is not running and steam.exe could not be found. Start Steam yourself, or choose steam.exe in Settings.');

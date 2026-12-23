@@ -30,6 +30,10 @@ test('Steam missing: clear error and the game is NOT launched', async () => {
   const f = fakes({ steamExe: '' });
   await assert.rejects(L.launchSequence(f.d), /steam\.exe could not be found/); assert.deepEqual(f.calls, []);
 });
+test('No to "Open Steam?": Steam is never touched, game launched directly', async () => {
+  const f = fakes({ openSteam: false, steamExe: '', isRunning: async () => { throw new Error('must not check'); } });
+  const r = await L.launchSequence(f.d); assert.deepEqual(f.calls, ['game']); assert.equal(r.steamStarted, false);
+});
 test('Steam start failure aborts before the game', async () => {
   const f = fakes({ startSteam: async () => { throw new Error('nope'); } });
   await assert.rejects(L.launchSequence(f.d), /nope/); assert.deepEqual(f.calls, []);

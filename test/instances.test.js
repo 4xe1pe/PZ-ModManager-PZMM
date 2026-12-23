@@ -39,32 +39,29 @@ test('switching instances never mixes or touches mods', async () => {
   assert.equal((await I.activate(w.link, w.b, { isManaged: w.managed })).already, true);
 });
 
-test('existing real Mods folder: import + backup, nothing deleted', async () => {
+test('existing real Mods folder: moved into the instance, no backup', async () => {
   const w = world();
   put(path.join(w.link, 'OldMod', 'mod.info'), 'old'); put(path.join(w.link, 'default.txt'), 'active');
-  put(path.join(w.a, 'OldMod', 'mod.info'), 'instance-version'); // must not be overwritten
-  const r = await I.activate(w.link, w.a, { isManaged: w.managed, confirmAdopt: async () => 'import' });
-  assert.equal(r.imported, 1); // default.txt copied, OldMod skipped (already in instance)
-  assert.equal(fs.readFileSync(path.join(w.a, 'OldMod', 'mod.info'), 'utf8'), 'instance-version');
-  assert.ok(fs.existsSync(path.join(w.a, 'default.txt')));
-  assert.ok(r.backup && fs.readFileSync(path.join(r.backup, 'OldMod', 'mod.info'), 'utf8') === 'old');
-  assert.ok(I.isLinkedTo(w.link, w.a));
+  put(path.join(w.link, 'Same', 'mod.info'), 's'); put(path.join(w.a, 'Same', 'mod.info'), 's');
+  const r = await I.activate(w.link, w.a, { isManaged: w.managed, confirmAdopt: async () => 'move' });
+  assert.equal(r.imported, 2); assert.ok(I.isLinkedTo(w.link, w.a));
+  assert.deepEqual(ls(w.a), ['OldMod', 'Same', 'default.txt']); assert.deepEqual(ls(w.zomboid), ['mods']);
 });
 
-test('existing Mods folder: backup-only and cancel', async () => {
-  let w = world(); put(path.join(w.link, 'M', 'mod.info'));
-  const r = await I.activate(w.link, w.a, { isManaged: w.managed, confirmAdopt: async () => 'backup' });
-  assert.deepEqual(ls(w.a), []); assert.ok(fs.existsSync(path.join(r.backup, 'M', 'mod.info')));
-  w = world(); put(path.join(w.link, 'M', 'mod.info'));
+test('existing Mods folder: cancel and conflicting version change nothing', async () => {
+  const w = world(); put(path.join(w.link, 'M', 'mod.info'), 'game');
   await assert.rejects(I.activate(w.link, w.a, { isManaged: w.managed, confirmAdopt: async () => 'cancel' }), /Cancelled/);
-  assert.equal(I.linkInfo(w.link).kind, 'dir'); assert.ok(fs.existsSync(path.join(w.link, 'M', 'mod.info')));
-  await assert.rejects(I.activate(w.link, w.a, { isManaged: w.managed }), /Cancelled/); // no callback -> safe default
+  await assert.rejects(I.activate(w.link, w.a, { isManaged: w.managed }), /Cancelled/);
+  put(path.join(w.a, 'M', 'mod.info'), 'inst');
+  await assert.rejects(I.activate(w.link, w.a, { isManaged: w.managed, confirmAdopt: async () => 'move' }), /different version of: M/);
+  assert.equal(fs.readFileSync(path.join(w.link, 'M', 'mod.info'), 'utf8'), 'game');
+  assert.equal(fs.readFileSync(path.join(w.a, 'M', 'mod.info'), 'utf8'), 'inst');
 });
 
 test('empty real folder is simply replaced', async () => {
   const w = world(); mk(w.link);
   const r = await I.activate(w.link, w.a, { isManaged: w.managed });
-  assert.equal(r.backup, null); assert.ok(I.isLinkedTo(w.link, w.a));
+  assert.ok(I.isLinkedTo(w.link, w.a));
 });
 
 test('foreign link is refused and left untouched', async () => {
@@ -80,14 +77,15 @@ test('a file in place of the folder is refused', async () => {
   assert.equal(fs.readFileSync(w.link, 'utf8'), 'file');
 });
 
-test('failure while linking rolls back (backup restored)', async () => {
+test('failure while linking rolls back (moved mods are put back)', async () => {
   const w = world(); put(path.join(w.link, 'Keep', 'mod.info'), 'keep');
   const orig = fsp.symlink; fsp.symlink = async () => { const e = new Error('boom'); e.code = 'EPERM'; throw e; };
-  try { await assert.rejects(I.activate(w.link, w.a, { isManaged: w.managed, confirmAdopt: async () => 'backup' }), /everything was restored/); }
+  try { await assert.rejects(I.activate(w.link, w.a, { isManaged: w.managed, confirmAdopt: async () => 'move' }), /everything was restored/); }
   finally { fsp.symlink = orig; }
   assert.equal(I.linkInfo(w.link).kind, 'dir');
   assert.equal(fs.readFileSync(path.join(w.link, 'Keep', 'mod.info'), 'utf8'), 'keep');
   assert.deepEqual(ls(w.zomboid), ['mods']); // no stray backup left behind
+  assert.deepEqual(ls(w.a), []);
 });
 
 test('failure while re-pointing restores the previous link', async () => {

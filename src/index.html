@@ -46,7 +46,7 @@
  <!-- Left sidebar: sections, profiles, instance browser -->
  <nav id="side">
   <div class="side-h">Library</div>
-  <button class="nav-item" data-s="mods"><svg class="ic"><use href="#i-box"/></svg><span>Mods</span><span id="modCount" class="count"></span></button>
+  <button class="nav-item" data-s="mods"><svg class="ic"><use href="#i-box"/></svg><span>Downloads</span><span id="modCount" class="count"></span></button>
   <button class="nav-item on" data-s="browser"><svg class="ic"><use href="#i-globe"/></svg><span>Workshop browser</span></button>
   <button class="nav-item" id="btnAllMods" data-s="all"><svg class="ic"><use href="#i-list"/></svg><span>All mods</span></button>
 
@@ -104,10 +104,6 @@
   <section id="allModsView" hidden>
    <div class="view-head">
     <div class="vh-title"><h2>All mods</h2><div class="muted">Every mod across all instances and version profiles.</div></div>
-    <div class="tabs" role="tablist" aria-label="All mods views">
-     <button class="tab on" role="tab" data-t="mods" aria-selected="true">Mods</button>
-     <button class="tab" role="tab" data-t="downloads" aria-selected="false">Downloads<span id="dlCount" class="count"></span></button>
-    </div>
     <span class="grow"></span>
     <span id="amCount" class="muted"></span>
    </div>
@@ -124,6 +120,7 @@
     </select>
     <span class="grow"></span>
     <span id="amActs" class="acts">
+     <button id="amCheck" title="Check the mods of the instance shown here, without downloading anything"><svg class="ic"><use href="#i-refresh"/></svg>Check for updates</button>
      <span class="muted">Move to</span>
      <select id="amTarget" class="sel-md" title="Target instance"></select>
      <button id="amMove" class="accent"><svg class="ic"><use href="#i-download"/></svg>Move</button>

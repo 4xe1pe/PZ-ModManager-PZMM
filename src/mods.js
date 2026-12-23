@@ -62,6 +62,34 @@ async function scanInstalled(modsDir) {
   return out;
 }
 
+const subDirs = async (p) => { try { return (await fsp.readdir(p, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return []; } };
+async function localInfo(dir) {
+  for (const d of [dir, ...(await subDirs(dir)).filter((n) => VERSION_DIR.test(n)).map((n) => path.join(dir, n))]) {
+    const info = await readModInfo(d);
+    if (info.id) return { id: info.id.toLowerCase(), time: (await fsp.stat(path.join(d, 'mod.info'))).mtimeMs };
+  }
+  return null;
+}
+
+/** finds the Workshop ID of hand-installed mods by matching their mod id against <root>/<wid>/[mods/]<mod> copies on disk */
+async function findWorkshopIds(locals, modsDir, roots) {
+  const ids = new Map();
+  for (const root of roots) for (const wid of (await subDirs(root)).filter((n) => /^\d+$/.test(n))) {
+    let base = path.join(root, wid);
+    if ((await subDirs(base)).includes('mods')) base = path.join(base, 'mods');
+    for (const n of await subDirs(base)) {
+      const info = await localInfo(path.join(base, n));
+      if (info) ids.set(info.id, (ids.get(info.id) || new Set()).add(wid));
+    }
+  }
+  const out = [];
+  for (const m of locals) {
+    const info = await localInfo(path.join(modsDir, m.name)), found = info && ids.get(info.id);
+    out.push({ ...m, wid: found && found.size === 1 ? [...found][0] : LOCAL_WID, downloadedAt: info ? Math.round(info.time) : m.downloadedAt });
+  }
+  return out;
+}
+
 /** adds the mods found in the instance's Mods folder that the index does not know (installed by hand or imported); they are never written to the index */
 async function withLocal(inst, idx) {
   const known = idx.filter((m) => m.status !== 'Failed' && m.name).map((m) => ({ n: m.name.toLowerCase(), p: (m.name + '_' + m.wid).toLowerCase() }));
@@ -194,4 +222,4 @@ function missingRequirements(idx) {
   return out;
 }
 
-module.exports = { moveMods, deleteMods, withLocal, withoutLocal, findPoster, hashDir, pushMods, readModInfo, missingRequirements };
+module.exports = { localInfo, findWorkshopIds, moveMods, deleteMods, withLocal, withoutLocal, findPoster, hashDir, pushMods, readModInfo, missingRequirements };

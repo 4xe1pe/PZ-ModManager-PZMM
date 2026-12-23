@@ -10,9 +10,8 @@
  * mod-menu's default.txt) transparently, and saves/options stay shared.
  *
  * Data safety rules:
- *  - a real, non-empty Zomboid\mods folder is NEVER deleted: it is renamed to a
- *    "<mods>.pzmm-backup-<timestamp>" sibling (same volume -> atomic) and optionally
- *    copied into the instance first;
+ *  - the contents of a real, non-empty Mods folder are MOVED into the instance (after
+ *    asking); no backup is made. A differing item with the same name stops the switch;
  *  - links are removed with unlink/rmdir only (never recursive), so link targets are untouched;
  *  - a link we did not create (pointing outside our instances) is never replaced;
  *  - every switch is verified by writing a probe file through the link and any failure rolls back.
@@ -53,21 +52,23 @@ async function removeLink(p) {
   if (linkInfo(p).kind !== 'link') throw err('Refusing to remove "' + p + '": it is not a link.');
   try { await fsp.unlink(p); } catch { await fsp.rmdir(p); } // never recursive: the target stays intact
 }
-const stamp = () => new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-function backupName(p) {
-  const base = p + '.pzmm-backup-' + stamp(); let n = base, i = 1;
-  while (fs.existsSync(n)) n = base + '-' + (++i);
-  return n;
+async function move(from, to) {
+  try { return await fsp.rename(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; }
+  // other drive: copy, then remove the original
+  try { await fsp.cp(from, to, { recursive: true, errorOnExist: true, force: false }); }
+  catch (e) { await fsp.rm(to, { recursive: true, force: true }).catch(() => {}); throw e; }
+  try { await fsp.rm(from, { recursive: true, force: true }); }
+  catch (e) { await fsp.cp(to, from, { recursive: true }); await fsp.rm(to, { recursive: true, force: true }); throw e; }
 }
-async function importInto(src, dest, names) {
-  let n = 0;
-  for (const name of names) {
-    const to = path.join(dest, name);
-    if (fs.existsSync(to)) continue; // never overwrite what the instance already has
-    await fsp.cp(path.join(src, name), to, { recursive: true, errorOnExist: true, force: false });
-    n++;
-  }
-  return n;
+/** true if both paths hold the same files with the same content */
+async function sameContent(a, b) {
+  const sa = await fsp.lstat(a), sb = await fsp.lstat(b);
+  if (sa.isFile() && sb.isFile()) return (await fsp.readFile(a)).equals(await fsp.readFile(b));
+  if (!sa.isDirectory() || !sb.isDirectory()) return false;
+  const x = (await fsp.readdir(a)).sort(), y = (await fsp.readdir(b)).sort();
+  if (x.length !== y.length || x.some((n, i) => n !== y[i])) return false;
+  for (const n of x) if (!(await sameContent(path.join(a, n), path.join(b, n)))) return false;
+  return true;
 }
 async function verify(link, target) {
   if (!samePath(link, target)) throw new Error('the link does not resolve to the instance folder');
@@ -82,7 +83,7 @@ const hint = (e) => (e && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code ==
 /**
  * Make `link` (the game's Mods folder) point to `target` (the instance's mods folder).
  * opts.isManaged(p)  -> true when p is the mods folder of one of our instances
- * opts.confirmAdopt({link, names, target}) -> 'import' | 'backup' | 'cancel'
+ * opts.confirmAdopt({link, names, target}) -> 'move' | 'cancel'
  */
 async function activate(link, target, opts = {}) {
   if (!link) throw err('No Project Zomboid Mods folder is configured for this profile.');
@@ -90,7 +91,14 @@ async function activate(link, target, opts = {}) {
   const log = opts.log || (() => {});
   try { await fsp.mkdir(target, { recursive: true }); } catch (e) { throw err('Cannot create the instance folder "' + target + '": ' + e.message); }
 
-  let li = linkInfo(link), backup = null, imported = 0, prevTarget = null;
+  let li = linkInfo(link), imported = 0, prevTarget = null;
+  const moved = [], dropped = []; // what left the real Mods folder, for rollback
+  const restore = async () => {
+    if (!moved.length && !dropped.length) return;
+    await fsp.mkdir(link, { recursive: true });
+    for (const n of moved) await move(path.join(target, n), path.join(link, n));
+    for (const n of dropped) await fsp.cp(path.join(target, n), path.join(link, n), { recursive: true });
+  };
   if (li.kind === 'link') {
     if (isLinkedTo(link, target)) { await verify(link, target).catch((e) => { throw err('The Mods link exists but does not work: ' + e.message); }); return { already: true }; }
     if (!isManaged(li.target)) throw err('The Mods folder "' + link + '" is a link to "' + li.target + '", which does not belong to this app. It was left untouched. Remove or move that link manually, or choose a different Mods folder in the left panel.');
@@ -103,13 +111,25 @@ async function activate(link, target, opts = {}) {
     if (!names.length) { await fsp.rmdir(link); }
     else {
       const choice = opts.confirmAdopt ? await opts.confirmAdopt({ link, names, target }) : 'cancel';
-      if (choice !== 'import' && choice !== 'backup') throw err('Cancelled - your Mods folder was not changed.');
-      if (choice === 'import') {
-        try { imported = await importInto(link, target, names); } catch (e) { throw err('Could not copy the current mods into the instance (nothing was changed): ' + e.message); }
+      if (choice !== 'move') throw err('Cancelled - your Mods folder was not changed.');
+      const same = new Set(), clash = [];
+      for (const n of names) {
+        const to = path.join(target, n);
+        if (!fs.existsSync(to)) continue;
+        if (await sameContent(path.join(link, n), to)) same.add(n); else clash.push(n);
       }
-      backup = backupName(link);
-      try { await fsp.rename(link, backup); } catch (e) { backup = null; throw err('Could not move the current Mods folder aside: ' + e.message + hint(e)); }
-      log('Existing Mods folder preserved as ' + backup);
+      if (clash.length) throw err('The instance already has a different version of: ' + clash.join(', ') + '. Nothing was changed. Remove the one you do not want (from "' + link + '" or "' + target + '"), then try again.');
+      try {
+        for (const n of names) {
+          if (same.has(n)) { await fsp.rm(path.join(link, n), { recursive: true, force: true }); dropped.push(n); }
+          else { await move(path.join(link, n), path.join(target, n)); moved.push(n); imported++; }
+        }
+        await fsp.rmdir(link);
+      } catch (e) {
+        await restore().catch(() => {});
+        throw err('Could not move the current mods into the instance: ' + e.message + hint(e));
+      }
+      log('Existing mods moved into the instance.');
     }
   }
 
@@ -119,10 +139,10 @@ async function activate(link, target, opts = {}) {
     await verify(link, target);
   } catch (e) { // roll back to exactly what was there before
     try { if (linkInfo(link).kind === 'link') await removeLink(link); } catch {}
-    try { if (backup) await fsp.rename(backup, link); else if (prevTarget) await fsp.symlink(prevTarget, link, 'junction'); } catch {}
+    try { if (moved.length || dropped.length) await restore(); else if (prevTarget) await fsp.symlink(prevTarget, link, 'junction'); } catch {}
     throw err('Could not switch the Mods folder to the instance (everything was restored): ' + e.message + hint(e) + (IS_WIN ? '. Junctions require an NTFS drive.' : ''));
   }
-  return { already: false, backup, imported };
+  return { already: false, imported };
 }
 
 module.exports = { activate, linkInfo, isLinkedTo, removeLink, samePath, inside, slugify, norm, err, hint };
